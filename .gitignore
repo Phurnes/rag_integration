@@ -1,0 +1,57 @@
+# Node modules
+node_modules/
+dist/
+build/
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.venv/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases
+*.db
+*.sqlite3
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Project specific
+backend/uploads/
+backend/static/
+backend/users.db
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment / secrets
+.env
+
+# Qwen model
+backend/models/*.gguf
+
+# Uploaded PDFs
+backend/uploads/*
+
+# Generated images
+backend/static/media/*
+
+# Python cache
+*.pyo
+*.pyd
+
+# IDE
+.vscode/
+.idea/
