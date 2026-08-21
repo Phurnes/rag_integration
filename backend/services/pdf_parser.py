@@ -1,74 +1,136 @@
-import fitz # PyMuPDF
 import os
-import cloudinary.uploader
+import re
+import fitz
 
-def chunk_text(text, chunk_size=300, overlap=50):
+
+def clean_text(text: str) -> str:
+    """
+    Clean extracted PDF text while preserving Unicode.
+    Supports English, Tamil and other Unicode text.
+    """
+
+    text = text.replace("\x00", " ")
+
+    # Normalize spaces/tabs
+    text = re.sub(r"[ \t]+", " ", text)
+
+    # Normalize excessive newlines
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
+
+
+def chunk_text(
+    text: str,
+    chunk_size: int = 300,
+    overlap: int = 50
+):
+    """
+    Split text into word-based chunks.
+    Unicode safe.
+    """
+
     words = text.split()
+
+    if not words:
+        return []
+
     chunks = []
-    for i in range(0, len(words), chunk_size - overlap):
-        chunk = " ".join(words[i:i + chunk_size])
-        if chunk.strip():
+
+    step = max(1, chunk_size - overlap)
+
+    for start in range(0, len(words), step):
+
+        chunk_words = words[
+            start:start + chunk_size
+        ]
+
+        if not chunk_words:
+            break
+
+        chunk = " ".join(chunk_words).strip()
+
+        if chunk:
             chunks.append(chunk)
+
+        if start + chunk_size >= len(words):
+            break
+
     return chunks
 
-def parse_pdf(pdf_path: str, static_dir: str):
+
+def parse_pdf(pdf_path: str):
     """
-    Parses a PDF, extracting text and associated images per page.
-    Returns a list of dicts representing chunks of text + metadata.
+    Parse PDF and return chunks with metadata.
     """
+
     doc = fitz.open(pdf_path)
-    file_id = os.path.basename(pdf_path).split('.')[0]
-    
+
+    file_id = os.path.splitext(
+        os.path.basename(pdf_path)
+    )[0]
+
     all_chunks = []
-    
-    for page_num in range(len(doc)):
-        page = doc[page_num]
-        
-        # Extract text
-        text = page.get_text("text").strip()
-        if len(text) < 10:
-            continue
-            
-        # Extract images
-        image_list = page.get_images(full=True)
-        saved_images = []
-        
-        for img_index, img in enumerate(image_list, start=1):
-            xref = img[0]
-            try:
-                base_image = doc.extract_image(xref)
-                image_bytes = base_image["image"]
-                image_ext = base_image["ext"]
-                
-                # Save image
-                image_filename = f"{file_id}_p{page_num + 1}_i{img_index}.{image_ext}"
-                image_path = os.path.join(static_dir, image_filename)
-                
-                with open(image_path, "wb") as f:
-                    f.write(image_bytes)
-                    
-                # Upload to Cloudinary
-                upload_result = cloudinary.uploader.upload(image_path, folder=f"antirag_pdf_images/{file_id}")
-                saved_images.append(upload_result["secure_url"])
-                
-                # Clean up local file
-                if os.path.exists(image_path):
-                    os.remove(image_path)
-            except Exception as e:
-                print(f"Error extracting image {img_index} on page {page_num+1}: {e}")
-                
-        # Split text into chunks
-        text_chunks = chunk_text(text)
-        
-        for chunk in text_chunks:
-            chunk_data = {
-                "text": chunk,
-                "metadata": {
-                    "file_id": file_id,
-                    "page_number": page_num + 1,
-                    "image_paths": ",".join(saved_images) if saved_images else ""
-                }
-            }
-            all_chunks.append(chunk_data)
-            
+
+    try:
+
+        for page_index in range(len(doc)):
+
+            page = doc[page_index]
+
+            page_number = page_index + 1
+
+            # --------------------------------
+            # Extract text
+            # --------------------------------
+
+            text = page.get_text("text")
+
+            text = clean_text(text)
+
+            # Ignore almost empty pages
+            if len(text) < 10:
+                continue
+
+            # --------------------------------
+            # Chunk page
+            # --------------------------------
+
+            chunks = chunk_text(
+                text,
+                chunk_size=300,
+                overlap=50
+            )
+
+            # --------------------------------
+            # Store chunks
+            # --------------------------------
+
+            for chunk_index, chunk in enumerate(chunks):
+
+                all_chunks.append({
+
+                    "text": chunk,
+
+                    "metadata": {
+
+                        "file_id": file_id,
+
+                        "page_number": page_number,
+
+                        "chunk_index": chunk_index
+
+                    }
+
+                })
+
+    finally:
+
+        doc.close()
+
+    print(
+        f"Parsed {file_id}: "
+        f"{len(all_chunks)} chunks"
+    )
+
     return all_chunks
