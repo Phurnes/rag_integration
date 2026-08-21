@@ -55,3 +55,26 @@ backend/static/media/*
 # IDE
 .vscode/
 .idea/
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Environment
+.env
+
+# Local AI models
+backend/models/
+*.gguf
+
+# Local vector database
+backend/chroma_db/
+
+# Uploaded/generated files
+backend/uploads/
+backend/static/
+
+# Test/cache
+.pytest_cache/

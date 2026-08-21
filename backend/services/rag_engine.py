@@ -1,6 +1,8 @@
 import os
+import json
 import re
-from typing import List, Dict, Any
+import asyncio
+from typing import List, Dict, Any, AsyncGenerator
 
 import chromadb
 from sentence_transformers import SentenceTransformer
@@ -10,226 +12,465 @@ from llama_cpp import Llama
 class RAGEngine:
 
     def __init__(self):
+        print("Initializing Local RAG Engine...")
 
-        print("\n================================")
-        print("Initializing Local RAG Engine")
-        print("================================")
+        # ============================================================
+        # PATHS
+        # ============================================================
 
-        # -----------------------------------------
-        # Paths
-        # -----------------------------------------
-
-        BASE_DIR = os.path.dirname(
-            os.path.dirname(
-                os.path.abspath(__file__)
-            )
+        self.base_dir = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
         )
 
         self.chroma_path = os.path.join(
-            BASE_DIR,
-            "data",
-            "chroma"
+            self.base_dir,
+            "chroma_db"
         )
 
-        self.model_path = os.path.join(
-            BASE_DIR,
-            "models",
-            "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf"
-        )
+        os.makedirs(self.chroma_path, exist_ok=True)
 
-        # Create directory
-        os.makedirs(
-            self.chroma_path,
-            exist_ok=True
-        )
+        # ============================================================
+        # CHROMA
+        # ============================================================
 
-        # -----------------------------------------
-        # Embedding model
-        # -----------------------------------------
-
-        print("\nLoading BGE-M3...")
-
-        self.embedding_model = SentenceTransformer(
-            "BAAI/bge-m3"
-        )
-
-        print("BGE-M3 loaded.")
-
-        # -----------------------------------------
-        # ChromaDB
-        # -----------------------------------------
-
-        print("\nInitializing ChromaDB...")
+        print("Initializing ChromaDB...")
 
         self.chroma_client = chromadb.PersistentClient(
             path=self.chroma_path
         )
 
-        self.collection = (
-            self.chroma_client
-            .get_or_create_collection(
-                name="rag_documents"
+        self.collection = self.chroma_client.get_or_create_collection(
+            name="rag_documents",
+            metadata={
+                "hnsw:space": "cosine"
+            }
+        )
+
+        print(
+            f"ChromaDB ready. Existing chunks: "
+            f"{self.collection.count()}"
+        )
+
+        # ============================================================
+        # BGE-M3
+        # ============================================================
+
+        print("Loading BGE-M3 embedding model...")
+
+        self.embedding_model = SentenceTransformer(
+            "BAAI/bge-m3"
+        )
+
+        print(
+            "BGE-M3 loaded. Dimension:",
+            self.embedding_model.get_sentence_embedding_dimension()
+        )
+
+        # ============================================================
+        # QWEN
+        # ============================================================
+
+        model_path = os.getenv("QWEN_MODEL_PATH")
+
+        if not model_path:
+            model_path = os.path.join(
+                self.base_dir,
+                "models",
+                "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf"
+            )
+
+        model_path = os.path.abspath(model_path)
+
+        print("Loading Qwen model from:", model_path)
+
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"Qwen model not found at:\n{model_path}\n\n"
+                "Set QWEN_MODEL_PATH in .env to the first GGUF shard."
+            )
+
+        # IMPORTANT:
+        # llama.cpp automatically reads the second shard when
+        # the GGUF model is split into multiple files.
+        # ==============================
+        # Load Qwen 2.5 7B GGUF
+        # ==============================
+
+        model_path = os.getenv(
+            "QWEN_MODEL_PATH",
+            os.path.join(
+                os.path.dirname(os.path.dirname(__file__)),
+                "models",
+                "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf"
             )
         )
 
-        print(
-            "Existing chunks:",
-            self.collection.count()
+        model_path = os.path.abspath(model_path)
+
+        print(f"Loading Qwen model from: {model_path}")
+
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"Qwen model not found at: {model_path}"
+            )
+
+        # The second shard must be in the SAME directory.
+        model_dir = os.path.dirname(model_path)
+
+        second_shard = os.path.join(
+            model_dir,
+            "qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf"
         )
 
-        # -----------------------------------------
-        # Qwen
-        # -----------------------------------------
+        if not os.path.exists(second_shard):
+            raise FileNotFoundError(
+                f"Qwen second shard not found at: {second_shard}"
+            )
 
-        print("\nLoading Qwen...")
-
-        print(
-            "Model:",
-            self.model_path
-        )
+        print("Qwen split GGUF detected:")
+        print("  Shard 1:", os.path.basename(model_path))
+        print("  Shard 2:", os.path.basename(second_shard))
 
         self.llm = Llama(
+            model_path=model_path,
 
-            model_path=self.model_path,
+            # CPU
+            n_gpu_layers=0,
 
+            # Important for split GGUF
+            split_mode=1,
+
+            # Increase context from the default 512
             n_ctx=4096,
-
-            n_threads=os.cpu_count() or 8,
 
             n_batch=256,
 
-            verbose=False
+            # Let llama.cpp determine CPU threads
+            n_threads=None,
+            n_threads_batch=None,
 
+            # Memory-map the model instead of copying it
+            use_mmap=True,
+
+            # Don't lock ~4.7 GB into RAM
+            use_mlock=False,
+
+            verbose=False
         )
 
-        print("Qwen loaded successfully.")
+        print("Qwen model loaded successfully.")
 
-        print("\n================================")
-        print("Local RAG Engine Ready")
-        print("================================\n")
+        print("Qwen model loaded.")
+        print("Local RAG Engine ready.")
 
+    # ================================================================
+    # TEXT NORMALIZATION
+    # ================================================================
 
-    # =====================================================
-    # ADD DOCUMENT
-    # =====================================================
+    def normalize_text(self, text: str) -> str:
+        """
+        Normalize whitespace without destroying Tamil Unicode text.
+        """
 
-    def add_documents(
+        if not text:
+            return ""
+
+        # Do NOT use ASCII-only regex here.
+        # Tamil characters must remain untouched.
+
+        text = text.replace("\x00", " ")
+
+        text = re.sub(
+            r"[ \t]+",
+            " ",
+            text
+        )
+
+        text = re.sub(
+            r"\n{3,}",
+            "\n\n",
+            text
+        )
+
+        return text.strip()
+
+    # ================================================================
+    # CHUNKING
+    # ================================================================
+
+    def chunk_text(
+        self,
+        text: str,
+        chunk_size: int = 450,
+        overlap: int = 80
+    ) -> List[str]:
+
+        text = self.normalize_text(text)
+
+        if not text:
+            return []
+
+        # Keep paragraphs together where possible.
+        paragraphs = [
+            p.strip()
+            for p in re.split(r"\n\s*\n", text)
+            if p.strip()
+        ]
+
+        chunks = []
+        current = ""
+
+        for paragraph in paragraphs:
+
+            # If paragraph itself is small enough
+            if len(current) + len(paragraph) <= chunk_size:
+                current = (
+                    paragraph
+                    if not current
+                    else current + "\n\n" + paragraph
+                )
+                continue
+
+            if current:
+                chunks.append(current.strip())
+
+            # Large paragraph -> sentence based splitting
+            if len(paragraph) > chunk_size:
+
+                sentences = re.split(
+                    r"(?<=[.!?।！？])\s+",
+                    paragraph
+                )
+
+                temp = ""
+
+                for sentence in sentences:
+
+                    if not sentence.strip():
+                        continue
+
+                    if len(temp) + len(sentence) <= chunk_size:
+                        temp = (
+                            sentence
+                            if not temp
+                            else temp + " " + sentence
+                        )
+                    else:
+                        if temp:
+                            chunks.append(temp.strip())
+
+                        # Keep overlap from previous chunk
+                        overlap_text = temp[-overlap:] if temp else ""
+
+                        temp = (
+                            overlap_text + " " + sentence
+                        ).strip()
+
+                if temp:
+                    current = temp
+                else:
+                    current = ""
+
+            else:
+                current = paragraph
+
+        if current:
+            chunks.append(current.strip())
+
+        return [
+            c for c in chunks
+            if len(c.strip()) >= 20
+        ]
+
+    # ================================================================
+    # EMBEDDINGS
+    # ================================================================
+
+    def create_embeddings(
+        self,
+        texts: List[str]
+    ) -> List[List[float]]:
+
+        if not texts:
+            return []
+
+        embeddings = self.embedding_model.encode(
+            texts,
+            batch_size=16,
+            normalize_embeddings=True,
+            show_progress_bar=False
+        )
+
+        return embeddings.tolist()
+
+    # ================================================================
+    # ADD DOCUMENT CHUNKS
+    # ================================================================
+
+    def add_chunks(
         self,
         chunks: List[Dict[str, Any]]
-    ):
+    ) -> int:
 
         if not chunks:
-            print("No chunks to add.")
-            return
+            return 0
 
         documents = []
-
         metadatas = []
-
         ids = []
 
-        embeddings = []
+        for index, chunk in enumerate(chunks):
 
-        for index, item in enumerate(chunks):
+            text = chunk.get("text", "").strip()
 
-            text = item["text"]
+            if not text:
+                continue
 
-            metadata = item["metadata"]
+            metadata = chunk.get(
+                "metadata",
+                {}
+            )
+
+            file_id = str(
+                metadata.get(
+                    "file_id",
+                    "unknown"
+                )
+            )
+
+            page_number = int(
+                metadata.get(
+                    "page_number",
+                    0
+                )
+            )
+
+            image_paths = metadata.get(
+                "image_paths",
+                ""
+            )
+
+            # Stable-ish unique ID
+            chunk_id = (
+                f"{file_id}"
+                f"_page_{page_number}"
+                f"_{index}"
+            )
+
+            # Chroma IDs cannot contain problematic duplicates.
+            chunk_id = re.sub(
+                r"[^a-zA-Z0-9_.-]",
+                "_",
+                chunk_id
+            )
 
             documents.append(text)
 
-            metadatas.append(metadata)
+            metadatas.append({
+                "file_id": file_id,
+                "page_number": page_number,
+                "image_paths": str(image_paths)
+            })
 
-            ids.append(
-                f"{metadata['file_id']}_"
-                f"{metadata['page_number']}_"
-                f"{metadata['chunk_index']}"
-            )
+            ids.append(chunk_id)
 
-        print(
-            f"Generating embeddings for "
-            f"{len(documents)} chunks..."
+        if not documents:
+            return 0
+
+        # ------------------------------------------------------------
+        # Remove old vectors for these files.
+        # This prevents duplicate chunks when the same PDF is uploaded
+        # again.
+        # ------------------------------------------------------------
+
+        file_ids = list({
+            metadata["file_id"]
+            for metadata in metadatas
+        })
+
+        for file_id in file_ids:
+            try:
+                self.collection.delete(
+                    where={
+                        "file_id": file_id
+                    }
+                )
+            except Exception:
+                pass
+
+        # ------------------------------------------------------------
+        # Create embeddings
+        # ------------------------------------------------------------
+
+        embeddings = self.create_embeddings(
+            documents
         )
 
-        embeddings = self.embedding_model.encode(
-            documents,
-            normalize_embeddings=True,
-            show_progress_bar=True
-        ).tolist()
+        # ------------------------------------------------------------
+        # Store locally in Chroma
+        # ------------------------------------------------------------
 
-        print("Adding to ChromaDB...")
-
-        self.collection.upsert(
-
+        self.collection.add(
             ids=ids,
-
             documents=documents,
-
-            metadatas=metadatas,
-
-            embeddings=embeddings
-
+            embeddings=embeddings,
+            metadatas=metadatas
         )
 
         print(
-            f"Added {len(documents)} chunks."
+            f"Added {len(documents)} chunks to ChromaDB."
         )
 
+        return len(documents)
 
-    # =====================================================
-    # RETRIEVE
-    # =====================================================
+    # ================================================================
+    # RETRIEVAL
+    # ================================================================
 
     def retrieve(
         self,
         question: str,
-        top_k: int = 5
-    ):
+        top_k: int = 8
+    ) -> List[Dict[str, Any]]:
 
-        print(
-            f"\nSearching ChromaDB for:\n"
-            f"{question}"
-        )
+        question = self.normalize_text(question)
 
-        query_embedding = (
-            self.embedding_model.encode(
-                question,
-                normalize_embeddings=True
-            ).tolist()
-        )
+        if not question:
+            return []
+
+        if self.collection.count() == 0:
+            return []
+
+        # ------------------------------------------------------------
+        # Query embedding
+        # ------------------------------------------------------------
+
+        query_embedding = self.create_embeddings(
+            [question]
+        )[0]
+
+        # ------------------------------------------------------------
+        # Chroma semantic retrieval
+        # ------------------------------------------------------------
 
         results = self.collection.query(
-
-            query_embeddings=[
-                query_embedding
-            ],
-
-            n_results=top_k,
-
+            query_embeddings=[query_embedding],
+            n_results=min(
+                top_k,
+                self.collection.count()
+            ),
             include=[
                 "documents",
                 "metadatas",
                 "distances"
             ]
-
         )
 
         retrieved = []
 
-        documents = results.get(
-            "documents",
-            [[]]
-        )[0]
-
-        metadatas = results.get(
-            "metadatas",
-            [[]]
-        )[0]
-
-        distances = results.get(
-            "distances",
-            [[]]
-        )[0]
+        documents = results.get("documents", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+        distances = results.get("distances", [[]])[0]
 
         for document, metadata, distance in zip(
             documents,
@@ -237,22 +478,25 @@ class RAGEngine:
             distances
         ):
 
-            # Chroma cosine distance
-            score = 1 - distance
+            # cosine distance -> similarity
+            similarity = 1.0 - float(distance)
 
             retrieved.append({
-
                 "text": document,
-
                 "metadata": metadata,
-
-                "score": score
-
+                "score": similarity
             })
 
-        # -----------------------------------------
-        # Keyword boost
-        # -----------------------------------------
+        # ------------------------------------------------------------
+        # Additional lexical signal
+        #
+        # Useful for:
+        #   exact project names
+        #   technical terms
+        #   Tamil words
+        #   names
+        #   acronyms
+        # ------------------------------------------------------------
 
         question_terms = set(
             re.findall(
@@ -272,211 +516,75 @@ class RAGEngine:
                 )
             )
 
-            overlap = 0
+            if question_terms and text_terms:
 
-            if question_terms:
-
-                overlap = (
-                    len(
-                        question_terms &
-                        text_terms
-                    )
-                    /
-                    len(question_terms)
+                overlap = len(
+                    question_terms & text_terms
+                ) / max(
+                    len(question_terms),
+                    1
                 )
 
-            item["final_score"] = (
-                0.85 * item["score"]
-                +
-                0.15 * overlap
-            )
+                item["final_score"] = (
+                    0.85 * item["score"]
+                    +
+                    0.15 * overlap
+                )
+
+            else:
+                item["final_score"] = item["score"]
 
         retrieved.sort(
             key=lambda x: x["final_score"],
             reverse=True
         )
 
-        print("\nRetrieved documents:")
-
-        for i, item in enumerate(
-            retrieved,
-            start=1
-        ):
-
-            print(
-                f"{i}. "
-                f"Page {item['metadata']['page_number']} "
-                f"Score: "
-                f"{item['final_score']:.4f}"
-            )
-
         return retrieved
 
-
-    # =====================================================
+    # ================================================================
     # BUILD CONTEXT
-    # =====================================================
+    # ================================================================
 
     def build_context(
         self,
-        retrieved
-    ):
+        retrieved: List[Dict[str, Any]]
+    ) -> str:
 
-        parts = []
+        context_parts = []
 
-        for index, item in enumerate(
-            retrieved,
-            start=1
-        ):
+        for index, item in enumerate(retrieved, start=1):
 
             metadata = item["metadata"]
 
-            parts.append(
-                f"""
-[Source {index}]
-Document: {metadata.get('file_id')}
-Page: {metadata.get('page_number')}
-
-Content:
-{item['text']}
-""".strip()
+            file_id = metadata.get(
+                "file_id",
+                "unknown"
             )
 
-        return "\n\n".join(parts)
+            page = metadata.get(
+                "page_number",
+                0
+            )
 
+            text = item["text"]
 
-    # =====================================================
-    # BUILD PROMPT
-    # =====================================================
+            context_parts.append(
+                f"[Source {index}]\n"
+                f"Document: {file_id}\n"
+                f"Page: {page}\n"
+                f"Content:\n{text}"
+            )
 
-    def build_prompt(
+        return "\n\n".join(context_parts)
+
+    # ================================================================
+    # SOURCES
+    # ================================================================
+
+    def get_sources(
         self,
-        question: str,
-        context: str
-    ):
-
-        return f"""
-You are a local document question-answering assistant.
-
-You MUST answer using ONLY the document context below.
-
-Rules:
-
-1. Do not use outside knowledge.
-2. Do not invent information.
-3. If the answer exists in the context, answer it directly.
-4. If the answer does not exist, say:
-   "I couldn't find that information in the uploaded document."
-5. Answer in the same language as the question.
-6. If the question is English, answer in English.
-7. If the question is Tamil, answer in Tamil.
-8. Keep the answer concise and accurate.
-9. Do not repeat irrelevant information.
-10. If the answer is clearly associated with a page, mention the page number.
-
-DOCUMENT CONTEXT:
-
-{context}
-
-QUESTION:
-
-{question}
-
-ANSWER:
-""".strip()
-
-
-    # =====================================================
-    # GENERATE ANSWER
-    # =====================================================
-
-    def generate_answer(
-        self,
-        question: str
-    ):
-
-        # -----------------------------------------
-        # Retrieve
-        # -----------------------------------------
-
-        retrieved = self.retrieve(
-            question,
-            top_k=5
-        )
-
-        if not retrieved:
-
-            return {
-
-                "answer":
-                    "I couldn't find that information "
-                    "in the uploaded document.",
-
-                "sources": []
-
-            }
-
-        # -----------------------------------------
-        # Context
-        # -----------------------------------------
-
-        context = self.build_context(
-            retrieved
-        )
-
-        # -----------------------------------------
-        # Prompt
-        # -----------------------------------------
-
-        prompt = self.build_prompt(
-            question,
-            context
-        )
-
-        print("\n================================")
-        print("GENERATING ANSWER")
-        print("================================")
-
-        # -----------------------------------------
-        # Qwen
-        # -----------------------------------------
-
-        result = self.llm.create_chat_completion(
-
-            messages=[
-
-                {
-                    "role": "system",
-                    "content":
-                        "You are a precise document "
-                        "question-answering assistant."
-                },
-
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-
-            ],
-
-            temperature=0.1,
-
-            top_p=0.9,
-
-            max_tokens=300,
-
-            stream=False
-
-        )
-
-        answer = (
-            result["choices"][0]["message"]["content"]
-            .strip()
-        )
-
-        # -----------------------------------------
-        # Sources
-        # -----------------------------------------
+        retrieved: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
 
         sources = []
 
@@ -491,14 +599,14 @@ ANSWER:
                 "unknown"
             )
 
-            page = metadata.get(
+            page_number = metadata.get(
                 "page_number",
                 0
             )
 
             key = (
                 file_id,
-                page
+                page_number
             )
 
             if key in seen:
@@ -506,40 +614,261 @@ ANSWER:
 
             seen.add(key)
 
+            image_paths = metadata.get(
+                "image_paths",
+                ""
+            )
+
+            images = []
+
+            if image_paths:
+                images = [
+                    x.strip()
+                    for x in str(
+                        image_paths
+                    ).split(",")
+                    if x.strip()
+                ]
+
             sources.append({
-
+                "page_number": page_number,
                 "file_id": file_id,
-
-                "page_number": page,
-
-                "text": item["text"]
-
+                "text_snippet": (
+                    item["text"][:300]
+                    + (
+                        "..."
+                        if len(item["text"]) > 300
+                        else ""
+                    )
+                ),
+                "images": images
             })
 
-        return {
+        return sources
 
-            "answer": answer,
+    # ================================================================
+    # PROMPT
+    # ================================================================
 
-            "sources": sources
+    def build_prompt(
+        self,
+        question: str,
+        context: str
+    ) -> str:
 
+        return f"""
+You are a document question-answering assistant.
+
+Answer the user's question using ONLY the supplied document context.
+
+Important rules:
+
+1. Do not invent information.
+2. Do not use outside knowledge.
+3. If the answer is not present in the context, say:
+   "I couldn't find that information in the uploaded documents."
+4. Prefer precise answers over long explanations.
+5. Preserve Tamil text exactly when it appears in the documents.
+6. If the question is in Tamil, answer in Tamil.
+7. If the question is in English, answer in English.
+8. If the question mixes Tamil and English, you may use the same mixed style.
+9. Mention the relevant document and page when useful.
+10. Never claim that information came from a page unless it exists in the supplied context.
+
+DOCUMENT CONTEXT:
+
+{context}
+
+USER QUESTION:
+
+{question}
+
+ANSWER:
+""".strip()
+
+    # ================================================================
+    # STREAM QUERY
+    # ================================================================
+
+    async def query_stream(
+    self,
+    question: str
+) -> AsyncGenerator[Dict[str, Any], None]:
+
+        retrieved = self.retrieve(
+            question,
+            top_k=8
+        )
+
+        # ------------------------------------------------------------
+        # No results
+        # ------------------------------------------------------------
+
+        if not retrieved:
+            yield {
+                "type": "sources",
+                "data": []
+            }
+
+            yield {
+                "type": "chunk",
+                "data": "I couldn't find that information in the uploaded documents."
+            }
+
+            return
+
+        # ------------------------------------------------------------
+        # Sources first
+        # ------------------------------------------------------------
+
+        sources = self.get_sources(retrieved)
+
+        yield {
+            "type": "sources",
+            "data": sources
         }
 
+        # ------------------------------------------------------------
+        # Build context
+        # ------------------------------------------------------------
 
-    # =====================================================
-    # CLEAR DATABASE
-    # =====================================================
+        context = self.build_context(retrieved)
+
+        prompt = self.build_prompt(
+            question,
+            context
+        )
+
+        # ------------------------------------------------------------
+        # Qwen generation
+        #
+        # IMPORTANT:
+        # Do NOT use the old queue + to_thread implementation.
+        # Generate normally in a worker thread and return the
+        # complete answer.
+        # ------------------------------------------------------------
+
+        def generate_answer():
+
+            response = self.llm.create_chat_completion(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a precise multilingual "
+                            "document question-answering assistant."
+                        )
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=0.1,
+                top_p=0.9,
+                max_tokens=1200,
+                stream=False
+            )
+
+            choices = response.get(
+                "choices",
+                []
+            )
+
+            if not choices:
+                return ""
+
+            return choices[0].get(
+                "message",
+                {}
+            ).get(
+                "content",
+                ""
+            )
+
+        try:
+
+            answer = await asyncio.to_thread(
+                generate_answer
+            )
+
+            if not answer:
+                answer = (
+                    "I couldn't generate an answer "
+                    "from the uploaded documents."
+                )
+
+            yield {
+                "type": "chunk",
+                "data": answer
+            }
+
+        except Exception as e:
+
+            print(
+                f"Qwen generation error: {e}"
+            )
+
+            yield {
+                "type": "error",
+                "data": str(e)
+            }
+
+    # ================================================================
+    # DELETE DOCUMENT
+    # ================================================================
+
+    def delete_document(
+        self,
+        file_id: str
+    ) -> bool:
+
+        try:
+
+            self.collection.delete(
+                where={
+                    "file_id": file_id
+                }
+            )
+
+            return True
+
+        except Exception as e:
+
+            print(
+                f"Error deleting document "
+                f"{file_id}: {e}"
+            )
+
+            return False
+
+    # ================================================================
+    # DELETE EVERYTHING
+    # ================================================================
 
     def clear_database(self):
 
-        self.chroma_client.delete_collection(
-            "rag_documents"
-        )
+        try:
 
-        self.collection = (
-            self.chroma_client
-            .get_or_create_collection(
-                name="rag_documents"
+            self.chroma_client.delete_collection(
+                "rag_documents"
             )
-        )
 
-        print("ChromaDB cleared.")
+            self.collection = (
+                self.chroma_client
+                .get_or_create_collection(
+                    name="rag_documents",
+                    metadata={
+                        "hnsw:space": "cosine"
+                    }
+                )
+            )
+
+            print("ChromaDB collection cleared.")
+
+        except Exception as e:
+
+            print(
+                "Error clearing ChromaDB:",
+                e
+            )
